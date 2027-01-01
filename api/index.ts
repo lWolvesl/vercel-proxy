@@ -10,13 +10,16 @@ export const config = {
 };
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
-  const target = determineTarget(req);
+  const parsed = parseTarget(req);
 
-  if (!target) {
-    return res.status(400).json({ error: 'Invalid target host' });
+  if (!parsed) {
+    return res.status(400).send(
+      '用法: /proxy/目标域名/路径  例如: /proxy/example.com/'
+    );
   }
 
-  // 处理 CORS 预检请求
+  const { targetOrigin, targetHost, targetPath } = parsed;
+
   if (req.method === 'OPTIONS') {
     res.setHeader('Access-Control-Allow-Origin', req.headers.origin || '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,PATCH,OPTIONS');
@@ -26,7 +29,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   }
 
   const proxy = createProxyMiddleware({
-    target,
+    target: targetOrigin,
     changeOrigin: true,
     secure: true,
     followRedirects: false,
@@ -35,10 +38,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     proxyTimeout: 9000,
     timeout: 9000,
 
-    pathRewrite: (path) => {
-      const host = req.headers.host || '';
-      return path.replace(new RegExp(`^/${host}`), '');
-    },
+    // 去掉 /proxy/目标域名 前缀，只把真实路径发给目标站
+    pathRewrite: () => targetPath,
 
     on: {
       proxyReq: (proxyReq) => {
@@ -48,41 +49,46 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
       proxyRes: responseInterceptor(async (responseBuffer, proxyRes, req, res) => {
         const proxyHost = req.headers.host;
-        const targetUrl = new URL(target);
 
-        // 1. 改写 301/302 的 Location 头，让浏览器地址栏跟着变且不跳出代理
+        // 1. 改写 301/302 重定向，强制留在 /proxy/目标域名 下
         const location = proxyRes.headers['location'];
         if (location && proxyHost) {
           try {
-            const locUrl = new URL(location, target);
-            if (locUrl.host === targetUrl.host) {
-              locUrl.host = proxyHost;
-              locUrl.protocol = 'https:';
-              res.setHeader('location', locUrl.toString());
-            }
+            const locUrl = new URL(location, targetOrigin);
+            const prefix = locUrl.protocol === 'http:' ? 'httpproxy' : 'proxy';
+            const newLocation = `https://${proxyHost}/${prefix}/${locUrl.host}${locUrl.pathname}${locUrl.search}${locUrl.hash}`;
+            res.setHeader('location', newLocation);
           } catch {}
         }
 
-        // 2. 移除限制跳转或嵌套的安全头
         res.removeHeader('content-security-policy');
         res.removeHeader('x-frame-options');
 
-        // 3. 仅对文本类资源替换源码中的原站域名
+        // 2. 只改写文本类资源（HTML/CSS/JS）里的链接
         const contentType = proxyRes.headers['content-type'] || '';
         const isText =
           contentType.includes('text/html') ||
           contentType.includes('text/css') ||
-          contentType.includes('javascript') ||
-          contentType.includes('application/json');
+          contentType.includes('javascript');
 
         if (!isText || !proxyHost) {
           return responseBuffer;
         }
 
         let body = responseBuffer.toString('utf8');
-        const escapedTargetHost = targetUrl.host.replace(/\./g, '\\.');
-        const hostRegex = new RegExp(`(https?:)?//${escapedTargetHost}`, 'gi');
-        body = body.replace(hostRegex, `https://${proxyHost}`);
+        const escapedTargetHost = targetHost.replace(/\./g, '\\.');
+
+        // 替换绝对链接: https://目标域名/xxx -> https://代理域名/proxy/目标域名/xxx
+        const absRegex = new RegExp(`(https?:)?//${escapedTargetHost}`, 'gi');
+        body = body.replace(absRegex, `https://${proxyHost}/proxy/${targetHost}`);
+
+        // 替换 HTML 里的根相对路径: href="/xxx" -> href="/proxy/目标域名/xxx"
+        if (contentType.includes('text/html')) {
+          body = body.replace(
+            /(href|src|action)=["']\/(?!\/|proxy\/|httpproxy\/)/gi,
+            `$1="/proxy/${targetHost}/`
+          );
+        }
 
         return body;
       }),
@@ -91,12 +97,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         const serverRes = res as ServerResponse;
         if (!serverRes.headersSent) {
           serverRes.writeHead(502, { 'Content-Type': 'application/json' });
-          serverRes.end(
-            JSON.stringify({
-              error: 'Bad Gateway',
-              message: err.message,
-            })
-          );
+          serverRes.end(JSON.stringify({ error: 'Bad Gateway', message: err.message }));
         }
       },
     },
@@ -104,35 +105,46 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
   return new Promise<void>((resolve, reject) => {
     proxy(req as IncomingMessage, res as ServerResponse, (err) => {
-      if (err) {
-        reject(err);
-      } else {
-        resolve();
-      }
+      if (err) reject(err);
+      else resolve();
     });
   });
 }
 
-function determineTarget(req: VercelRequest): string | null {
-  const host = req.headers.host;
-  if (!host) return null;
+function parseTarget(req: VercelRequest): {
+  targetOrigin: string;
+  targetHost: string;
+  targetPath: string;
+} | null {
+  const url = req.url || '/';
 
-  // 换成你绑定在 Vercel 上的根域名（不要带 https://）
-  const BASE_DOMAIN = 'p.wolves.top';
+  // 1. 直接匹配 /proxy/目标域名/路径 或 /httpproxy/目标域名/路径
+  const match = url.match(/^\/(proxy|httpproxy)\/([^/?#]+)(.*)$/);
+  if (match) {
+    const protocol = match[1] === 'httpproxy' ? 'http:' : 'https:';
+    const targetHost = match[2];
+    const targetPath = match[3] || '/';
+    return {
+      targetOrigin: `${protocol}//${targetHost}`,
+      targetHost,
+      targetPath,
+    };
+  }
 
-  if (host.endsWith(`.${BASE_DOMAIN}`)) {
-    // 提取子域名部分，例如：github-com.yourdomain.com -> github-com
-    const sub = host.slice(0, -(BASE_DOMAIN.length + 1));
-
-    // 将连字符还原成点（如果目标站本身带连字符，可以用双连字符 -- 区分，这里先按最通用的单连字符处理）
-    // 访问 github-com.yourdomain.com -> https://github.com
-    // 访问 api-github-com.yourdomain.com -> https://api.github.com
-    const targetHost = sub.replace(/-/g, '.');
-    if (targetHost) {
-      return `https://${targetHost}`;
+  // 2. 兜底：如果网页里发出的相对路径请求丢了 /proxy/ 前缀，从 Referer 里捞出当前正在逛的目标站
+  const referer = req.headers.referer;
+  if (referer) {
+    const refMatch = referer.match(/\/(proxy|httpproxy)\/([^/?#]+)/);
+    if (refMatch) {
+      const protocol = refMatch[1] === 'httpproxy' ? 'http:' : 'https:';
+      const targetHost = refMatch[2];
+      return {
+        targetOrigin: `${protocol}//${targetHost}`,
+        targetHost,
+        targetPath: url,
+      };
     }
   }
 
-  // 直接访问根域名时的默认目标
-  return 'https://github.com';
+  return null;
 }
