@@ -115,18 +115,24 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
 function determineTarget(req: VercelRequest): string | null {
   const host = req.headers.host;
-  if (!host) return 'https://default-target.com';
+  if (!host) return null;
 
-  // 按需把你要代理的目标域名加进白名单，或者直接修改下面的默认返回地址
-  const ALLOWED_TARGETS = ['example.com', 'api.github.com'];
+  // 换成你绑定在 Vercel 上的根域名（不要带 https://）
+  const BASE_DOMAIN = 'p.wolves.top';
 
-  const parts = host.split('.');
-  if (parts.length > 1) {
-    const candidate = `${parts[1]}.${parts[0]}`;
-    if (ALLOWED_TARGETS.includes(candidate)) {
-      return `https://${candidate}`;
+  if (host.endsWith(`.${BASE_DOMAIN}`)) {
+    // 提取子域名部分，例如：github-com.yourdomain.com -> github-com
+    const sub = host.slice(0, -(BASE_DOMAIN.length + 1));
+
+    // 将连字符还原成点（如果目标站本身带连字符，可以用双连字符 -- 区分，这里先按最通用的单连字符处理）
+    // 访问 github-com.yourdomain.com -> https://github.com
+    // 访问 api-github-com.yourdomain.com -> https://api.github.com
+    const targetHost = sub.replace(/-/g, '.');
+    if (targetHost) {
+      return `https://${targetHost}`;
     }
   }
 
-  return 'https://default-target.com';
+  // 直接访问根域名时的默认目标
+  return 'https://github.com';
 }
